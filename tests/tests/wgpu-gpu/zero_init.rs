@@ -62,6 +62,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         WRITE_TEXTURE_STENCIL_LEAVES_DEPTH_UNINIT_DEPTH24PLUS_STENCIL8,
         WRITE_TEXTURE_STENCIL_LEAVES_DEPTH_UNINIT_DEPTH32FLOAT_STENCIL8,
         DYNAMIC_OFFSET_BUFFER_BINDING_INIT,
+        RENDER_BUNDLE_REBINDING_BUFFER_ZERO_INITS_IT_ONCE,
         COPY_TEXTURE_TO_BUFFER_3D_SOURCE_ORIGIN_Z_UNINIT,
         COPY_TEXTURE_TO_TEXTURE_3D_SOURCE_ORIGIN_Z_UNINIT,
         COPY_BUFFER_TO_TEXTURE_3D_DEST_ORIGIN_Z_PARTIAL,
@@ -991,6 +992,204 @@ static DYNAMIC_OFFSET_BUFFER_BINDING_INIT: GpuTestConfiguration = GpuTestConfigu
             data[nonzero.unwrap()],
         );
     });
+
+// A render bundle that binds the same uniform buffer through two bind groups, in
+// turn at each draw, zero-initializes it at its first execution, and doesn't
+// clear it again at a later one, after a write.
+#[gpu_test]
+static RENDER_BUNDLE_REBINDING_BUFFER_ZERO_INITS_IT_ONCE: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(TestParameters::default().expect_fail(FailureCase::webgl2()))
+        .run_async(|ctx| async move {
+            const FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
+            const ROW: u32 = COPY_BYTES_PER_ROW_ALIGNMENT;
+
+            let uniform = ctx.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let target = ctx.device.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&TextureViewDescriptor::default());
+
+            let module = ctx.device.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(
+                    "
+                    @group(0) @binding(0) var<uniform> value: vec4<u32>;
+                    @vertex
+                    fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                        let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+                        return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+                    }
+                    @fragment
+                    fn fs_main() -> @location(0) vec4<u32> {
+                        return value;
+                    }
+                    "
+                    .into(),
+                ),
+            });
+            let bgl = ctx
+                .device
+                .create_bind_group_layout(&BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &[BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(16),
+                        },
+                        count: None,
+                    }],
+                });
+            let pipeline_layout = ctx
+                .device
+                .create_pipeline_layout(&PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            let pipeline = ctx
+                .device
+                .create_render_pipeline(&RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&pipeline_layout),
+                    vertex: VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: MultisampleState::default(),
+                    fragment: Some(FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(FORMAT.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            let bind_group = || {
+                ctx.device.create_bind_group(&BindGroupDescriptor {
+                    label: None,
+                    layout: &bgl,
+                    entries: &[BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    }],
+                })
+            };
+            let bind_groups = [bind_group(), bind_group()];
+
+            // A `RenderBundleEncoder` isn't `Send`, so it must not live across an `await`.
+            let bundle = {
+                let mut bundle_encoder =
+                    ctx.device
+                        .create_render_bundle_encoder(&RenderBundleEncoderDescriptor {
+                            label: None,
+                            color_formats: &[Some(FORMAT)],
+                            depth_stencil: None,
+                            sample_count: 1,
+                            multiview: None,
+                        });
+                bundle_encoder.set_pipeline(&pipeline);
+                for bind_group in bind_groups.iter().cycle().take(16) {
+                    bundle_encoder.set_bind_group(0, bind_group, &[]);
+                    bundle_encoder.draw(0..3, 0..1);
+                }
+                bundle_encoder.finish(&RenderBundleDescriptor::default())
+            };
+
+            let readback = ctx.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: u64::from(ROW),
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // The first execution reads the fresh buffer, the second one a written value.
+            for (value, message) in [
+                (0, "the bundle read uninitialized memory"),
+                (7, "the bundle cleared the buffer again"),
+            ] {
+                if value != 0 {
+                    ctx.queue
+                        .write_buffer(&uniform, 0, bytemuck::cast_slice(&[value; 4]));
+                }
+                let mut encoder = ctx
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor::default());
+                encoder
+                    .begin_render_pass(&RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(Color {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 1.0,
+                                }),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .execute_bundles([&bundle]);
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(ROW),
+                            rows_per_image: None,
+                        },
+                    },
+                    Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                ctx.queue.submit([encoder.finish()]);
+
+                let slice = readback.slice(..16);
+                slice.map_async(MapMode::Read, |_| ());
+                ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+                let texel: Vec<u32> = {
+                    let mapped = slice.get_mapped_range().unwrap();
+                    bytemuck::cast_slice(&mapped).to_vec()
+                };
+                readback.unmap();
+                assert_eq!(texel, [value; 4], "{message}");
+            }
+        });
 
 // Tests of initialization of 3D textures.
 //

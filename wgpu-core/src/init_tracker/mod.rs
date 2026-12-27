@@ -31,9 +31,12 @@ system there are two kind of writes:
 
  */
 
-use core::{fmt, iter, ops::Range};
+use alloc::vec::Vec;
+use core::{fmt, hash::Hash, iter, ops::Range};
 
 use smallvec::SmallVec;
+
+use crate::FastHashSet;
 
 mod buffer;
 mod texture;
@@ -44,7 +47,7 @@ pub(crate) use texture::{
     TextureInitTrackerAction,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MemoryInitKind {
     // The memory range is going to be written by an already initialized source,
     // thus doesn't need extra attention other than marking as initialized.
@@ -278,10 +281,23 @@ impl InitTracker<u32> {
     }
 }
 
+/// Keeps the first of each group of actions with the same key, in their order.
+///
+/// A render bundle replays its init actions at every execution. An action only
+/// reads the resource's init status there and takes effect at submission, in
+/// order, so a later action equal to an earlier one of the same bundle has no
+/// effect and needs no replay.
+pub(crate) fn retain_first_by_key<T, K: Hash + Eq>(actions: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let mut seen = FastHashSet::default();
+    actions.retain(|action| seen.insert(key(action)));
+}
+
 #[cfg(test)]
 mod test {
     use alloc::{vec, vec::Vec};
     use core::ops::Range;
+
+    use super::{retain_first_by_key, MemoryInitKind};
 
     type Tracker = super::InitTracker<u32>;
 
@@ -422,5 +438,52 @@ mod test {
         tracker.discard(3);
         assert_eq!(tracker.uninitialized_ranges.len(), 1);
         assert_eq!(tracker.uninitialized_ranges[0], 0..10);
+    }
+
+    #[test]
+    fn retain_first_by_key_drops_repeated_actions() {
+        use MemoryInitKind::{ImplicitlyInitialized as Implicit, NeedsInitializedMemory as Needs};
+        // (resource, range, kind), as a bundle that binds the same groups again
+        // and again records them.
+        let mut actions = vec![
+            (1, 0..4, Needs),
+            (2, 0..8, Needs),
+            (1, 0..4, Needs),
+            (1, 0..4, Implicit),
+            (1, 4..8, Needs),
+            (2, 0..8, Needs),
+            (1, 0..4, Needs),
+            (2, 0..8, Implicit),
+        ];
+        retain_first_by_key(&mut actions, |action| action.clone());
+        assert_eq!(
+            actions,
+            vec![
+                (1, 0..4, Needs),
+                (2, 0..8, Needs),
+                (1, 0..4, Implicit),
+                (1, 4..8, Needs),
+                (2, 0..8, Implicit),
+            ]
+        );
+    }
+
+    #[test]
+    fn retain_first_by_key_keeps_the_first_zero_init() {
+        // A resource that a bundle first reads keeps its read first, so it is still
+        // zero-initialized before the bundle's later write marks it initialized.
+        let mut actions = vec![
+            (1, 0..4, MemoryInitKind::NeedsInitializedMemory),
+            (1, 0..4, MemoryInitKind::ImplicitlyInitialized),
+            (1, 0..4, MemoryInitKind::NeedsInitializedMemory),
+        ];
+        retain_first_by_key(&mut actions, |action| action.clone());
+        assert_eq!(
+            actions,
+            vec![
+                (1, 0..4, MemoryInitKind::NeedsInitializedMemory),
+                (1, 0..4, MemoryInitKind::ImplicitlyInitialized),
+            ]
+        );
     }
 }

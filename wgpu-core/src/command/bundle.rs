@@ -112,7 +112,9 @@ use crate::{
     },
     hub::Hub,
     id, impl_resource_type, impl_storage_item,
-    init_tracker::{BufferInitTrackerAction, MemoryInitKind, TextureInitTrackerAction},
+    init_tracker::{
+        retain_first_by_key, BufferInitTrackerAction, MemoryInitKind, TextureInitTrackerAction,
+    },
     pipeline::{PipelineFlags, RenderPipeline},
     resource::{
         Buffer, DestroyedResourceError, Fallible, InvalidResourceError, Labeled, ParentDevice,
@@ -544,10 +546,28 @@ impl RenderBundleEncoder {
             flat_dynamic_offsets,
             device,
             commands,
-            buffer_memory_init_actions,
-            texture_memory_init_actions,
+            mut buffer_memory_init_actions,
+            mut texture_memory_init_actions,
             ..
         } = state;
+
+        // `flush_bindings` appends a bind group's actions at each of its uses, and
+        // `execute_bundle` replays them all at every execution.
+        retain_first_by_key(&mut buffer_memory_init_actions, |action| {
+            (
+                Arc::as_ptr(&action.buffer),
+                action.range.clone(),
+                action.kind,
+            )
+        });
+        retain_first_by_key(&mut texture_memory_init_actions, |action| {
+            (
+                Arc::as_ptr(&action.texture),
+                action.range.mip_range.clone(),
+                action.range.layer_range.clone(),
+                action.kind,
+            )
+        });
 
         let tracker_indices = device.tracker_indices.bundles.clone();
         let discard_hal_labels = device
