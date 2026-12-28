@@ -302,6 +302,11 @@ impl TextureUsageScope {
         self.ordered_uses_mask = ordered_uses_mask;
     }
 
+    /// Returns a list of all textures tracked.
+    pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Texture>> + '_ {
+        self.metadata.owned_resources()
+    }
+
     /// Returns true if the tracker owns no resources.
     ///
     /// This is a O(n) operation.

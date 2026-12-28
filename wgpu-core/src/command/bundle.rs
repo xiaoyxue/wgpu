@@ -1322,6 +1322,16 @@ impl RenderBundle {
         indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
         snatch_guard: &SnatchGuard,
     ) -> Result<(), ExecutionError> {
+        // Check each of the bundle's buffers and textures once, instead of each
+        // bind group's at every `SetBindGroup`. `self.used` holds them all, and
+        // none can be destroyed while we hold `snatch_guard`.
+        for buffer in self.used.buffers.used_resources() {
+            buffer.try_raw(snatch_guard)?;
+        }
+        for texture in self.used.textures.used_resources() {
+            texture.try_raw(snatch_guard)?;
+        }
+
         let mut offsets = self.base.dynamic_offsets.as_slice();
         let mut pipeline_layout = None::<Arc<PipelineLayout>>;
         if !self.discard_hal_labels {
@@ -1338,7 +1348,9 @@ impl RenderBundle {
                     num_dynamic_offsets,
                     bind_group,
                 } => {
-                    let raw_bg = bind_group.as_ref().unwrap().try_raw(snatch_guard)?;
+                    let bind_group = bind_group.as_ref().unwrap();
+                    // SAFETY: We checked the group's buffers and textures above.
+                    let raw_bg = unsafe { bind_group.try_raw_resources_checked(snatch_guard)? };
                     unsafe {
                         raw.set_bind_group(
                             pipeline_layout

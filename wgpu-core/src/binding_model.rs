@@ -1374,6 +1374,21 @@ impl BindGroup {
             texture.try_raw(guard)?;
         }
 
+        // SAFETY: We just checked the group's buffers and textures under `guard`.
+        unsafe { self.try_raw_resources_checked(guard) }
+    }
+
+    /// [`Self::try_raw`] without its check of the group's buffers and textures.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have checked, under `guard`, that none of the group's
+    /// buffers and textures is destroyed: a destroyed resource's bind groups keep
+    /// their raw groups until a later device poll.
+    pub(crate) unsafe fn try_raw_resources_checked<'a>(
+        &'a self,
+        guard: &'a SnatchGuard,
+    ) -> Result<&'a dyn hal::DynBindGroup, DestroyedResourceError> {
         self.raw
             .get(guard)
             .map(|raw| raw.as_ref())

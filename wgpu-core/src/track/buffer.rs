@@ -109,6 +109,11 @@ impl BufferUsageScope {
         self.ordered_uses_mask = ordered_uses_mask;
     }
 
+    /// Returns a list of all buffers tracked.
+    pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> + '_ {
+        self.metadata.owned_resources()
+    }
+
     /// Extend the vectors to let the given index be valid.
     fn allow_index(&mut self, index: usize) {
         if index >= self.state.len() {
