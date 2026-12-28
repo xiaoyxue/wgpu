@@ -3,11 +3,13 @@
 use wgpu_test::valid;
 
 /// A render bundle that binds a uniform buffer and a sampled texture through two
-/// bind groups, in turn at each draw.
+/// bind groups, in turn at each draw. Before them, it sets a group of another
+/// buffer, which it replaces before any draw.
 struct Bundle {
     device: wgpu::Device,
     queue: wgpu::Queue,
     buffer: wgpu::Buffer,
+    replaced: wgpu::Buffer,
     texture: wgpu::Texture,
     target: wgpu::TextureView,
     bundle: wgpu::RenderBundle,
@@ -18,12 +20,16 @@ impl Bundle {
 
     fn new() -> Self {
         let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: false,
-        });
+        let uniform = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            })
+        };
+        let buffer = uniform("uniform");
+        let replaced = uniform("replaced");
         let texture_descriptor = |label, usage| wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -89,7 +95,7 @@ impl Bundle {
             cache: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = || {
+        let bind_group = |buffer: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &pipeline.get_bind_group_layout(0),
@@ -105,7 +111,8 @@ impl Bundle {
                 ],
             })
         };
-        let bind_groups = [bind_group(), bind_group()];
+        let bind_groups = [bind_group(&buffer), bind_group(&buffer)];
+        let replaced_group = bind_group(&replaced);
 
         let mut encoder =
             device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
@@ -116,6 +123,7 @@ impl Bundle {
                 multiview: None,
             });
         encoder.set_pipeline(&pipeline);
+        encoder.set_bind_group(0, &replaced_group, &[]);
         for bind_group in bind_groups.iter().cycle().take(4) {
             encoder.set_bind_group(0, bind_group, &[]);
             encoder.draw(0..1, 0..1);
@@ -126,6 +134,7 @@ impl Bundle {
             device,
             queue,
             buffer,
+            replaced,
             texture,
             target,
             bundle,
@@ -157,7 +166,9 @@ impl Bundle {
 }
 
 /// Asserts that executing `bundle` fails at its `execute_bundle` command, which
-/// encodes no command over a destroyed resource, and not only at submission.
+/// then encodes none of the bundle's commands. A destroyed resource's error is
+/// reported at submission either way: this checks that it comes from the bundle's
+/// execution, not from the submission's own check of the command buffer.
 fn assert_destroyed_at_execution(bundle: &Bundle, resource: &str) {
     let scope = bundle
         .device
@@ -195,4 +206,13 @@ fn render_bundle_with_destroyed_texture_fails() {
     let bundle = Bundle::new();
     bundle.texture.destroy();
     assert_destroyed_at_execution(&bundle, "Texture with 'sampled' label");
+}
+
+/// A replaced group is never bound, but its resources are the bundle's, which
+/// executing it checks as a whole.
+#[test]
+fn render_bundle_with_destroyed_replaced_buffer_fails() {
+    let bundle = Bundle::new();
+    bundle.replaced.destroy();
+    assert_destroyed_at_execution(&bundle, "Buffer with 'replaced' label");
 }
