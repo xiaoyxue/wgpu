@@ -337,6 +337,76 @@ fn create_external_texture() {
     );
 }
 
+/// Ensures an [`ExternalTexture`] can't be created from a plane of another device.
+///
+/// Two devices of one instance can give their textures the same tracker index, so a
+/// usage scope holding both would track only one of them, and a render bundle
+/// checks its resources for destruction through its usage scope.
+#[test]
+fn create_external_texture_from_another_devices_plane() {
+    let instance = Instance::new(InstanceDescriptor {
+        backends: Backends::NOOP,
+        backend_options: BackendOptions {
+            noop: NoopBackendOptions::enabled(),
+            ..Default::default()
+        },
+        ..InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+        .expect("noop adapter");
+    let request_device = |label| {
+        pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            label: Some(label),
+            required_features: Features::EXTERNAL_TEXTURE,
+            ..Default::default()
+        }))
+        .expect("noop device")
+    };
+    let (device, _queue) = request_device("device");
+    let (other_device, _other_queue) = request_device("other device");
+
+    let plane_texture = other_device.create_texture(&TextureDescriptor {
+        label: Some("plane"),
+        size: Extent3d {
+            width: 512,
+            height: 512,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let plane_view = plane_texture.create_view(&TextureViewDescriptor {
+        label: Some("plane"),
+        ..Default::default()
+    });
+
+    let _ = fail(
+        &device,
+        || {
+            device.create_external_texture(
+                &ExternalTextureDescriptor {
+                    format: ExternalTextureFormat::Rgba,
+                    label: None,
+                    width: plane_texture.width(),
+                    height: plane_texture.height(),
+                    yuv_conversion_matrix: [0.0; 16],
+                    gamut_conversion_matrix: [0.0; 9],
+                    src_transfer_function: Default::default(),
+                    dst_transfer_function: Default::default(),
+                    sample_transform: [0.0; 6],
+                    load_transform: [0.0; 6],
+                },
+                &[&plane_view],
+            )
+        },
+        Some("Device with 'other device' label of TextureView with 'plane' label doesn't match Device with 'device' label"),
+    );
+}
+
 /// Ensures an [`ExternalTexture`] can be bound to a [`BindingType::ExternalTexture`]
 /// resource binding.
 #[test]
