@@ -15,6 +15,13 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+/// Images at least this large get their own `VkDeviceMemory` instead of a range of a shared
+/// block. A block only goes back to the driver once every allocation in it is freed, and
+/// mipmapped power-of-two images are just over a third of a power-of-two block (a 4096x4096
+/// RGBA8 image with mips is 1707 bytes over a third of 256 MiB), so two of them leave about
+/// a third of their block unused. Filament uses the same threshold (`VulkanTexture.cpp`).
+const DEDICATED_IMAGE_MIN_SIZE: u64 = 2 * 1024 * 1024;
+
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
     ///
@@ -1201,7 +1208,13 @@ impl crate::Device for super::Device {
                 },
                 location: gpu_allocator::MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme: if self.shared.private_caps.dedicated_allocation
+                    && image.requirements.size >= DEDICATED_IMAGE_MIN_SIZE
+                {
+                    gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image.raw)
+                } else {
+                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+                },
             })
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_image(image.raw, None) };

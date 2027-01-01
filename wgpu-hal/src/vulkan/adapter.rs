@@ -2443,6 +2443,7 @@ impl super::Instance {
                 .is_some_and(|ext| ext.shader_zero_initialize_workgroup_memory == vk::TRUE),
             image_format_list: phd_capabilities.device_api_version >= vk::API_VERSION_1_2
                 || phd_capabilities.supports_extension(khr::image_format_list::NAME),
+            dedicated_allocation: phd_capabilities.device_api_version >= vk::API_VERSION_1_1,
             maximum_samplers: phd_capabilities
                 .properties
                 .limits
