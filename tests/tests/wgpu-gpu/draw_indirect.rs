@@ -31,8 +31,11 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         MULTI_DRAW_INDIRECT,
         BUNDLE_MULTI_DRAW_INDIRECT,
         BUNDLE_MULTI_DRAW_INDEXED_INDIRECT,
+        BUNDLE_MULTI_DRAW_INDIRECT_OOB,
+        BUNDLE_MULTI_DRAW_INDEXED_INDIRECT_OOB,
         BUNDLE_MULTI_DRAW_INDIRECT_COUNT,
         BUNDLE_MULTI_DRAW_INDEXED_INDIRECT_COUNT,
+        COUNT_DRAWS_OF_ZERO_MAX,
     ]);
 }
 
@@ -844,12 +847,19 @@ struct BundleMultiDraw {
     indexed: bool,
     /// Whether the number of draws comes from a count buffer.
     count_buffer: bool,
+    /// Whether the multi-draw has an out-of-bounds draw between its two others, which
+    /// indirect validation must drop alone. Count draws bypass indirect validation, so
+    /// they never have one.
+    out_of_bounds: bool,
 }
 
-/// Tests multi-draws in a render bundle: a multi-draw of two draws, or a count draw
-/// whose count buffer holds two of its three draws. The two draws cover the top-left
-/// and top-right quadrants; the third would cover the bottom half, which must stay
-/// clear. The bundle runs in two passes, to reuse the indirect validation's buffers.
+/// Tests multi-draws in a render bundle: a multi-draw of two draws (three, with an
+/// out-of-bounds one between them), or a count draw whose count buffer holds two of its
+/// three draws. The two draws cover the top-left and top-right quadrants; the third
+/// would cover the bottom half, which must stay clear. A draw takes its quad at a
+/// `first_vertex` or `base_vertex` (non-zero but for the first quad), and its position
+/// offset at `first_instance` 1: instance 0 moves the quad off the target. The bundle
+/// runs in two passes, to reuse the indirect validation's buffers.
 async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
     #[rustfmt::skip]
     let vertex_buffer_content: [f32; 36] = [
@@ -868,25 +878,35 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
         contents: bytemuck::cast_slice(&vertex_buffer_content),
         usage: wgpu::BufferUsages::VERTEX,
     });
+    let instance_buffer = ctx.device.create_buffer_init(&BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&[4.0f32, 4.0, 0.0, 0.0]),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
     let index_buffer = ctx.device.create_buffer_init(&BufferInitDescriptor {
         label: None,
-        contents: bytemuck::cast_slice(&core::array::from_fn::<u32, 18, _>(|i| i as u32)),
+        contents: bytemuck::cast_slice(&[0u32, 1, 2, 3, 4, 5]),
         usage: wgpu::BufferUsages::INDEX,
     });
 
     // A first draw pads the arguments, so that the bundle's draws start at a non-zero
-    // offset.
+    // offset. `None` is a draw beyond the vertices, or the indices.
     let indirect_offset = if draw.indexed { 20 } else { 16 };
+    let quads: &[Option<u32>] = if draw.out_of_bounds {
+        &[Some(0), Some(0), None, Some(1), Some(2)]
+    } else {
+        &[Some(0), Some(0), Some(1), Some(2)]
+    };
     let mut indirect_bytes = Vec::new();
-    for quad in [0, 0, 1, 2] {
+    for &quad in quads {
         if draw.indexed {
             indirect_bytes.extend_from_slice(
                 wgpu::util::DrawIndexedIndirectArgs {
                     index_count: 6,
                     instance_count: 1,
-                    first_index: 6 * quad,
-                    base_vertex: 0,
-                    first_instance: 0,
+                    first_index: if quad.is_some() { 0 } else { 6 },
+                    base_vertex: 6 * quad.unwrap_or(0) as i32,
+                    first_instance: 1,
                 }
                 .as_bytes(),
             );
@@ -895,13 +915,14 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
                 wgpu::util::DrawIndirectArgs {
                     vertex_count: 6,
                     instance_count: 1,
-                    first_vertex: 6 * quad,
-                    first_instance: 0,
+                    first_vertex: 6 * quad.unwrap_or(3),
+                    first_instance: 1,
                 }
                 .as_bytes(),
             );
         }
     }
+    let draws = if draw.out_of_bounds { 3 } else { 2 };
     let indirect_buffer = ctx.device.create_buffer_init(&BufferInitDescriptor {
         label: None,
         contents: &indirect_bytes,
@@ -920,8 +941,8 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
             source: wgpu::ShaderSource::Wgsl(
                 "
                 @vertex
-                fn vs_main(@location(0) position: vec2f) -> @builtin(position) vec4f {
-                    return vec4f(position, 0.0, 1.0);
+                fn vs_main(@location(0) position: vec2f, @location(1) offset: vec2f) -> @builtin(position) vec4f {
+                    return vec4f(position + offset, 0.0, 1.0);
                 }
 
                 @fragment
@@ -938,11 +959,18 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
             label: None,
             layout: None,
             vertex: wgpu::VertexState {
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0 => Float32x2],
-                })],
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &vertex_attr_array![0 => Float32x2],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &vertex_attr_array![1 => Float32x2],
+                    }),
+                ],
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
@@ -977,19 +1005,25 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
                 });
         bundle_encoder.set_pipeline(&pipeline);
         bundle_encoder.set_vertex_buffer(0, vertex_buffer.slice(..));
+        bundle_encoder.set_vertex_buffer(1, instance_buffer.slice(..));
         bundle_encoder.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         match draw {
             BundleMultiDraw {
                 indexed: false,
                 count_buffer: false,
-            } => bundle_encoder.multi_draw_indirect(&indirect_buffer, indirect_offset, 2),
+                ..
+            } => bundle_encoder.multi_draw_indirect(&indirect_buffer, indirect_offset, draws),
             BundleMultiDraw {
                 indexed: true,
                 count_buffer: false,
-            } => bundle_encoder.multi_draw_indexed_indirect(&indirect_buffer, indirect_offset, 2),
+                ..
+            } => {
+                bundle_encoder.multi_draw_indexed_indirect(&indirect_buffer, indirect_offset, draws)
+            }
             BundleMultiDraw {
                 indexed: false,
                 count_buffer: true,
+                ..
             } => bundle_encoder.multi_draw_indirect_count(
                 &indirect_buffer,
                 indirect_offset,
@@ -1000,6 +1034,7 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
             BundleMultiDraw {
                 indexed: true,
                 count_buffer: true,
+                ..
             } => bundle_encoder.multi_draw_indexed_indirect_count(
                 &indirect_buffer,
                 indirect_offset,
@@ -1092,13 +1127,13 @@ async fn bundle_multi_draw(ctx: TestingContext, draw: BundleMultiDraw) {
 }
 
 macro_rules! make_bundle_test {
-    ($name:ident, $indexed:expr, $count_buffer:expr, $features:expr) => {
+    ($name:ident, $indexed:expr, $count_buffer:expr, $out_of_bounds:expr, $features:expr) => {
         #[gpu_test]
         static $name: GpuTestConfiguration = GpuTestConfiguration::new()
             .parameters(
                 TestParameters::default()
                     .downlevel_flags(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
-                    .features($features)
+                    .features(wgpu::Features::INDIRECT_FIRST_INSTANCE.union($features))
                     .limits(wgpu::Limits::downlevel_defaults()),
             )
             .run_async(|ctx| {
@@ -1107,6 +1142,7 @@ macro_rules! make_bundle_test {
                     BundleMultiDraw {
                         indexed: $indexed,
                         count_buffer: $count_buffer,
+                        out_of_bounds: $out_of_bounds,
                     },
                 )
             });
@@ -1117,23 +1153,177 @@ make_bundle_test!(
     BUNDLE_MULTI_DRAW_INDIRECT,
     false,
     false,
+    false,
     wgpu::Features::empty()
 );
 make_bundle_test!(
     BUNDLE_MULTI_DRAW_INDEXED_INDIRECT,
     true,
     false,
+    false,
+    wgpu::Features::empty()
+);
+make_bundle_test!(
+    BUNDLE_MULTI_DRAW_INDIRECT_OOB,
+    false,
+    false,
+    true,
+    wgpu::Features::empty()
+);
+make_bundle_test!(
+    BUNDLE_MULTI_DRAW_INDEXED_INDIRECT_OOB,
+    true,
+    false,
+    true,
     wgpu::Features::empty()
 );
 make_bundle_test!(
     BUNDLE_MULTI_DRAW_INDIRECT_COUNT,
     false,
     true,
+    false,
     wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
 );
 make_bundle_test!(
     BUNDLE_MULTI_DRAW_INDEXED_INDIRECT_COUNT,
     true,
     true,
+    false,
     wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
 );
+
+#[gpu_test]
+static COUNT_DRAWS_OF_ZERO_MAX: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .downlevel_flags(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+            .features(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+            .limits(wgpu::Limits::downlevel_defaults()),
+    )
+    .run_async(count_draws_of_zero_max);
+
+/// Count draws of at most zero draws, in a bundle and in a pass, from fresh buffers at
+/// non-zero offsets. Their empty ranges must not reach the buffers' initialization,
+/// which would clear zero bytes (`VUID-vkCmdFillBuffer-size-00026`).
+async fn count_draws_of_zero_max(ctx: TestingContext) {
+    let shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "
+                @vertex
+                fn vs_main() -> @builtin(position) vec4f {
+                    return vec4f(0.0, 0.0, 0.0, 1.0);
+                }
+
+                @fragment
+                fn fs_main() -> @location(0) vec4f {
+                    return vec4f(1.0);
+                }
+                "
+                .into(),
+            ),
+        });
+    let pipeline = ctx
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                buffers: &[],
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::R8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+    let index_buffer = ctx.device.create_buffer_init(&BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&[0u32, 0, 0]),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let fresh = |size| {
+        ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        })
+    };
+    let (bundle_args, bundle_count) = (fresh(32), fresh(8));
+    let (pass_args, pass_count) = (fresh(32), fresh(8));
+
+    // In a block: the encoder is not `Send`, so it must not live across an `await`.
+    let bundle = {
+        let mut bundle_encoder =
+            ctx.device
+                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: None,
+                    color_formats: &[Some(wgpu::TextureFormat::R8Unorm)],
+                    depth_stencil: None,
+                    sample_count: 1,
+                    multiview: None,
+                });
+        bundle_encoder.set_pipeline(&pipeline);
+        bundle_encoder.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        bundle_encoder.multi_draw_indirect_count(&bundle_args, 4, &bundle_count, 4, 0);
+        bundle_encoder.multi_draw_indexed_indirect_count(&bundle_args, 4, &bundle_count, 4, 0);
+        bundle_encoder.finish(&wgpu::RenderBundleDescriptor::default())
+    };
+
+    let target = ctx
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                ops: wgpu::Operations::default(),
+                resolve_target: None,
+                view: &target,
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.execute_bundles([&bundle]);
+        pass.set_pipeline(&pipeline);
+        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.multi_draw_indirect_count(&pass_args, 4, &pass_count, 4, 0);
+        pass.multi_draw_indexed_indirect_count(&pass_args, 4, &pass_count, 4, 0);
+    }
+    ctx.queue.submit([encoder.finish()]);
+    ctx.async_poll(wgpu::PollType::wait_indefinitely())
+        .await
+        .unwrap();
+}

@@ -134,6 +134,8 @@ pub enum RenderCommandError {
         args_size: u64,
         buffer_size: u64,
     },
+    #[error("Indirect count buffer offset {0:?} is not a multiple of 4")]
+    UnalignedIndirectCountBufferOffset(wgt::BufferAddress),
     #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
     IndirectCountBufferOverrun {
         count_bytes: u64,
@@ -167,6 +169,7 @@ impl WebGpuError for RenderCommandError {
             | Self::InvalidScissorRect(..)
             | Self::UnalignedIndirectBufferOffset(..)
             | Self::IndirectBufferOverrun { .. }
+            | Self::UnalignedIndirectCountBufferOffset(..)
             | Self::IndirectCountBufferOverrun { .. }
             | Self::Unimplemented(..) => ErrorType::Validation,
         }

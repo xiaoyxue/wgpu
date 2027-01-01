@@ -1,6 +1,6 @@
 //! Tests of [`wgpu::RenderBundle`] and related.
 
-use wgpu_test::valid;
+use wgpu_test::{fail, valid};
 
 /// A render bundle that binds a uniform buffer and a sampled texture through two
 /// bind groups, in turn at each draw. Before them, it sets a group of another
@@ -220,6 +220,8 @@ fn render_bundle_with_destroyed_replaced_buffer_fails() {
 /// A pipeline without vertex buffers, for render bundles of indirect draws.
 struct IndirectDraws {
     device: wgpu::Device,
+    /// Kept so that the device can encode commands.
+    _queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -227,7 +229,7 @@ impl IndirectDraws {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
     fn new(features: wgpu::Features) -> Self {
-        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
             required_features: features,
             ..Default::default()
         });
@@ -268,7 +270,11 @@ impl IndirectDraws {
             multiview_mask: None,
             cache: None,
         });
-        Self { device, pipeline }
+        Self {
+            device,
+            _queue: queue,
+            pipeline,
+        }
     }
 
     fn buffer(&self, label: &str, size: u64) -> wgpu::Buffer {
@@ -367,4 +373,63 @@ fn render_bundle_multi_draw_count_beyond_count_buffer_fails() {
     let indirect = draws.buffer("indirect", 48);
     let count = draws.buffer("count", 8);
     draws.bundle(|encoder| encoder.multi_draw_indirect_count(&indirect, 0, &count, 8, 3));
+}
+
+#[test]
+#[should_panic = "Indirect count buffer offset 2 is not a multiple of 4"]
+fn render_bundle_multi_draw_count_unaligned_count_offset_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let indirect = draws.buffer("indirect", 48);
+    let count = draws.buffer("count", 8);
+    draws.bundle(|encoder| encoder.multi_draw_indirect_count(&indirect, 0, &count, 2, 1));
+}
+
+/// A render pass checks the count offset like a bundle.
+#[test]
+fn render_pass_multi_draw_count_unaligned_count_offset_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let indirect = draws.buffer("indirect", 48);
+    let count = draws.buffer("count", 8);
+    let target = draws
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: IndirectDraws::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = draws
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations::default(),
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&draws.pipeline);
+        pass.multi_draw_indirect_count(&indirect, 0, &count, 2, 1);
+    }
+    fail(
+        &draws.device,
+        || encoder.finish(),
+        Some("Indirect count buffer offset 2 is not a multiple of 4"),
+    );
 }

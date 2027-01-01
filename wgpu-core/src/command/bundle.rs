@@ -1412,6 +1412,11 @@ fn multi_draw_indirect_count(
         }
     };
 
+    if !count_buffer_offset.is_multiple_of(4) {
+        return Err(
+            RenderCommandError::UnalignedIndirectCountBufferOffset(count_buffer_offset).into(),
+        );
+    }
     let count_bytes = 4;
     if count_buffer.size < count_bytes || count_buffer.size - count_bytes < count_buffer_offset {
         return Err(RenderCommandError::IndirectCountBufferOverrun {
@@ -1432,6 +1437,11 @@ fn multi_draw_indirect_count(
         .trackers
         .buffers
         .merge_single(&count_buffer, wgt::BufferUses::INDIRECT)?;
+
+    // No draw can run, and an empty range must not reach the buffer's initialization.
+    if max_count == 0 {
+        return Ok(());
+    }
 
     state
         .buffer_memory_init_actions

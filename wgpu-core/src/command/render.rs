@@ -3514,14 +3514,11 @@ fn multi_draw_indirect_count(
         }
     };
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        indirect_buffer.initialization_status.read().create_action(
-            &indirect_buffer,
-            offset..offset + args_size,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
-
+    if !count_buffer_offset.is_multiple_of(4) {
+        return Err(
+            RenderCommandError::UnalignedIndirectCountBufferOffset(count_buffer_offset).into(),
+        );
+    }
     let begin_count_offset = count_buffer_offset;
     let count_bytes = 4;
     if count_buffer.size < count_bytes || count_buffer.size - count_bytes < count_buffer_offset {
@@ -3532,6 +3529,19 @@ fn multi_draw_indirect_count(
         }
         .into());
     }
+
+    // No draw can run, and an empty range must not reach the buffer's initialization.
+    if max_count == 0 {
+        return Ok(());
+    }
+
+    state.pass.base.buffer_memory_init_actions.extend(
+        indirect_buffer.initialization_status.read().create_action(
+            &indirect_buffer,
+            offset..offset + args_size,
+            MemoryInitKind::NeedsInitializedMemory,
+        ),
+    );
     state.pass.base.buffer_memory_init_actions.extend(
         count_buffer.initialization_status.read().create_action(
             &count_buffer,
