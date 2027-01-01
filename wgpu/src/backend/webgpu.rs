@@ -3974,6 +3974,60 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
             .draw_indexed_indirect_with_f64(&buffer.inner, indirect_offset as f64);
     }
 
+    fn multi_draw_indirect(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count: u32,
+    ) {
+        let buffer = indirect_buffer.as_webgpu();
+
+        for i in 0..count {
+            let offset = indirect_offset + i as crate::BufferAddress * 16;
+            self.inner
+                .draw_indirect_with_f64(&buffer.inner, offset as f64);
+        }
+    }
+
+    fn multi_draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count: u32,
+    ) {
+        let buffer = indirect_buffer.as_webgpu();
+
+        for i in 0..count {
+            let offset = indirect_offset + i as crate::BufferAddress * 20;
+            self.inner
+                .draw_indexed_indirect_with_f64(&buffer.inner, offset as f64);
+        }
+    }
+
+    fn multi_draw_indirect_count(
+        &mut self,
+        _indirect_buffer: &dispatch::DispatchBuffer,
+        _indirect_offset: crate::BufferAddress,
+        _count_buffer: &dispatch::DispatchBuffer,
+        _count_buffer_offset: crate::BufferAddress,
+        _max_count: u32,
+    ) {
+        panic!(
+            "MULTI_DRAW_INDIRECT_COUNT feature must be enabled to call multi_draw_indirect_count"
+        )
+    }
+
+    fn multi_draw_indexed_indirect_count(
+        &mut self,
+        _indirect_buffer: &dispatch::DispatchBuffer,
+        _indirect_offset: crate::BufferAddress,
+        _count_buffer: &dispatch::DispatchBuffer,
+        _count_buffer_offset: crate::BufferAddress,
+        _max_count: u32,
+    ) {
+        panic!("MULTI_DRAW_INDIRECT_COUNT feature must be enabled to call multi_draw_indexed_indirect_count")
+    }
+
     fn finish(self, desc: &crate::RenderBundleDescriptor<'_>) -> dispatch::DispatchRenderBundle
     where
         Self: Sized,

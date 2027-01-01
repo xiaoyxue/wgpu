@@ -967,12 +967,6 @@ pub enum RenderPassErrorInner {
     MissingFeatures(#[from] MissingFeatures),
     #[error(transparent)]
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
-    #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
-    IndirectCountBufferOverrun {
-        count_bytes: u64,
-        begin_count_offset: u64,
-        count_buffer_size: u64,
-    },
     #[error(transparent)]
     ResourceUsageCompatibility(#[from] ResourceUsageCompatibilityError),
     #[error("Render bundle has incompatible targets, {0}")]
@@ -1097,7 +1091,6 @@ impl WebGpuError for RenderPassError {
             | RenderPassErrorInner::MismatchedResolveTextureFormat { .. }
             | RenderPassErrorInner::InvalidDepthOps
             | RenderPassErrorInner::InvalidStencilOps
-            | RenderPassErrorInner::IndirectCountBufferOverrun { .. }
             | RenderPassErrorInner::ResourceUsageCompatibility(..)
             | RenderPassErrorInner::IncompatibleBundleReadOnlyDepthStencil { .. }
             | RenderPassErrorInner::MultiViewMismatch
@@ -3290,117 +3283,25 @@ fn multi_draw_indirect(
         ),
     );
 
-    fn draw(
-        raw_encoder: &mut dyn hal::DynCommandEncoder,
-        family: DrawCommandFamily,
-        indirect_buffer: &dyn hal::DynBuffer,
-        offset: u64,
-        count: u32,
-    ) {
-        match family {
-            DrawCommandFamily::Draw => unsafe {
-                raw_encoder.draw_indirect(indirect_buffer, offset, count);
-            },
-            DrawCommandFamily::DrawIndexed => unsafe {
-                raw_encoder.draw_indexed_indirect(indirect_buffer, offset, count);
-            },
-            DrawCommandFamily::DrawMeshTasks => unsafe {
-                raw_encoder.draw_mesh_tasks_indirect(indirect_buffer, offset, count);
-            },
-        }
-    }
-
     if validate_indirect {
-        struct DrawData {
-            buffer_index: usize,
-            offset: u64,
-            count: u32,
-        }
-
-        struct DrawContext<'a> {
-            raw_encoder: &'a mut dyn hal::DynCommandEncoder,
-            device: &'a Device,
-
-            indirect_draw_validation_resources: &'a mut crate::indirect_validation::DrawResources,
-            indirect_draw_validation_batcher: &'a mut crate::indirect_validation::DrawBatcher,
-
-            indirect_buffer: Arc<Buffer>,
-            family: DrawCommandFamily,
-            vertex_or_index_limit: u64,
-            instance_limit: u64,
-        }
-
-        impl<'a> DrawContext<'a> {
-            fn add(&mut self, offset: u64) -> Result<DrawData, DeviceError> {
-                let (dst_resource_index, dst_offset) = self.indirect_draw_validation_batcher.add(
-                    self.indirect_draw_validation_resources,
-                    self.device,
-                    &self.indirect_buffer,
-                    offset,
-                    self.family,
-                    self.vertex_or_index_limit,
-                    self.instance_limit,
-                )?;
-                Ok(DrawData {
-                    buffer_index: dst_resource_index,
-                    offset: dst_offset,
-                    count: 1,
-                })
-            }
-            fn draw(&mut self, draw_data: DrawData) {
-                let dst_buffer = self
-                    .indirect_draw_validation_resources
-                    .get_dst_buffer(draw_data.buffer_index);
-                draw(
-                    self.raw_encoder,
-                    self.family,
-                    dst_buffer,
-                    draw_data.offset,
-                    draw_data.count,
-                );
-            }
-        }
-
-        let mut draw_ctx = DrawContext {
-            raw_encoder: state.pass.base.raw_encoder,
-            device: state.pass.base.device,
-            indirect_draw_validation_resources: state.pass.base.indirect_draw_validation_resources,
+        encode_validated_indirect_draws(
+            state.pass.base.raw_encoder,
+            state.pass.base.device,
+            state.pass.base.indirect_draw_validation_resources,
             indirect_draw_validation_batcher,
-            indirect_buffer,
+            &indirect_buffer,
+            offset,
+            count,
             family,
-            vertex_or_index_limit: if family == DrawCommandFamily::DrawIndexed {
+            if family == DrawCommandFamily::DrawIndexed {
                 state.index.limit
             } else {
                 state.vertex.limits.vertex_limit
             },
-            instance_limit: state.vertex.limits.instance_limit,
-        };
-
-        let mut current_draw_data = draw_ctx.add(offset)?;
-
-        for i in 1..count {
-            let draw_data = draw_ctx.add(offset + stride * i as u64)?;
-
-            if draw_data.buffer_index == current_draw_data.buffer_index {
-                #[cfg(debug_assertions)]
-                {
-                    let dst_stride =
-                        get_dst_stride_of_indirect_args(state.pass.base.device.backend(), family);
-                    debug_assert_eq!(
-                        draw_data.offset,
-                        current_draw_data.offset + dst_stride * current_draw_data.count as u64
-                    );
-                }
-                current_draw_data.count += 1;
-            } else {
-                draw_ctx.draw(current_draw_data);
-                current_draw_data = draw_data;
-            }
-        }
-
-        draw_ctx.draw(current_draw_data);
+            state.vertex.limits.instance_limit,
+        )?;
     } else {
-        draw(
+        encode_indirect_draws(
             state.pass.base.raw_encoder,
             family,
             indirect_buffer.try_raw(state.pass.base.snatch_guard)?,
@@ -3409,6 +3310,132 @@ fn multi_draw_indirect(
         );
     };
 
+    Ok(())
+}
+
+/// Encodes `count` tightly packed indirect draws of `family` from `indirect_buffer`.
+pub(super) fn encode_indirect_draws(
+    raw_encoder: &mut dyn hal::DynCommandEncoder,
+    family: DrawCommandFamily,
+    indirect_buffer: &dyn hal::DynBuffer,
+    offset: u64,
+    count: u32,
+) {
+    match family {
+        DrawCommandFamily::Draw => unsafe {
+            raw_encoder.draw_indirect(indirect_buffer, offset, count);
+        },
+        DrawCommandFamily::DrawIndexed => unsafe {
+            raw_encoder.draw_indexed_indirect(indirect_buffer, offset, count);
+        },
+        DrawCommandFamily::DrawMeshTasks => unsafe {
+            raw_encoder.draw_mesh_tasks_indirect(indirect_buffer, offset, count);
+        },
+    }
+}
+
+/// Adds `count` (at least one) tightly packed indirect draws of `family` from
+/// `indirect_buffer` to `indirect_draw_validation_batcher`, and encodes them from the
+/// buffers their validated arguments go to: consecutive draws whose arguments land in
+/// the same buffer as one multi-draw.
+pub(super) fn encode_validated_indirect_draws(
+    raw_encoder: &mut dyn hal::DynCommandEncoder,
+    device: &Device,
+    indirect_draw_validation_resources: &mut crate::indirect_validation::DrawResources,
+    indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
+    indirect_buffer: &Arc<Buffer>,
+    offset: u64,
+    count: u32,
+    family: DrawCommandFamily,
+    vertex_or_index_limit: u64,
+    instance_limit: u64,
+) -> Result<(), DeviceError> {
+    struct DrawData {
+        buffer_index: usize,
+        offset: u64,
+        count: u32,
+    }
+
+    struct DrawContext<'a> {
+        raw_encoder: &'a mut dyn hal::DynCommandEncoder,
+        device: &'a Device,
+
+        indirect_draw_validation_resources: &'a mut crate::indirect_validation::DrawResources,
+        indirect_draw_validation_batcher: &'a mut crate::indirect_validation::DrawBatcher,
+
+        indirect_buffer: &'a Arc<Buffer>,
+        family: DrawCommandFamily,
+        vertex_or_index_limit: u64,
+        instance_limit: u64,
+    }
+
+    impl<'a> DrawContext<'a> {
+        fn add(&mut self, offset: u64) -> Result<DrawData, DeviceError> {
+            let (dst_resource_index, dst_offset) = self.indirect_draw_validation_batcher.add(
+                self.indirect_draw_validation_resources,
+                self.device,
+                self.indirect_buffer,
+                offset,
+                self.family,
+                self.vertex_or_index_limit,
+                self.instance_limit,
+            )?;
+            Ok(DrawData {
+                buffer_index: dst_resource_index,
+                offset: dst_offset,
+                count: 1,
+            })
+        }
+        fn draw(&mut self, draw_data: DrawData) {
+            let dst_buffer = self
+                .indirect_draw_validation_resources
+                .get_dst_buffer(draw_data.buffer_index);
+            encode_indirect_draws(
+                self.raw_encoder,
+                self.family,
+                dst_buffer,
+                draw_data.offset,
+                draw_data.count,
+            );
+        }
+    }
+
+    debug_assert!(count > 0);
+    let stride = get_src_stride_of_indirect_args(family);
+
+    let mut draw_ctx = DrawContext {
+        raw_encoder,
+        device,
+        indirect_draw_validation_resources,
+        indirect_draw_validation_batcher,
+        indirect_buffer,
+        family,
+        vertex_or_index_limit,
+        instance_limit,
+    };
+
+    let mut current_draw_data = draw_ctx.add(offset)?;
+
+    for i in 1..count {
+        let draw_data = draw_ctx.add(offset + stride * i as u64)?;
+
+        if draw_data.buffer_index == current_draw_data.buffer_index {
+            #[cfg(debug_assertions)]
+            {
+                let dst_stride = get_dst_stride_of_indirect_args(device.backend(), family);
+                debug_assert_eq!(
+                    draw_data.offset,
+                    current_draw_data.offset + dst_stride * current_draw_data.count as u64
+                );
+            }
+            current_draw_data.count += 1;
+        } else {
+            draw_ctx.draw(current_draw_data);
+            current_draw_data = draw_data;
+        }
+    }
+
+    draw_ctx.draw(current_draw_data);
     Ok(())
 }
 
@@ -3498,11 +3525,12 @@ fn multi_draw_indirect_count(
     let begin_count_offset = count_buffer_offset;
     let count_bytes = 4;
     if count_buffer.size < count_bytes || count_buffer.size - count_bytes < count_buffer_offset {
-        return Err(RenderPassErrorInner::IndirectCountBufferOverrun {
+        return Err(RenderCommandError::IndirectCountBufferOverrun {
             begin_count_offset,
             count_bytes: 4,
             count_buffer_size: count_buffer.size,
-        });
+        }
+        .into());
     }
     state.pass.base.buffer_memory_init_actions.extend(
         count_buffer.initialization_status.read().create_action(

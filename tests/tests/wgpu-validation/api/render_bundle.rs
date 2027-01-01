@@ -216,3 +216,155 @@ fn render_bundle_with_destroyed_replaced_buffer_fails() {
     bundle.replaced.destroy();
     assert_destroyed_at_execution(&bundle, "Buffer with 'replaced' label");
 }
+
+/// A pipeline without vertex buffers, for render bundles of indirect draws.
+struct IndirectDraws {
+    device: wgpu::Device,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl IndirectDraws {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+    fn new(features: wgpu::Features) -> Self {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "
+                @vertex
+                fn vs_main() -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(0.0);
+                }
+                @fragment
+                fn fs_main() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0);
+                }
+                "
+                .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(Self::FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { device, pipeline }
+    }
+
+    fn buffer(&self, label: &str, size: u64) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// A bundle of the draws `record` records after setting the pipeline.
+    fn bundle<'a>(
+        &'a self,
+        record: impl FnOnce(&mut wgpu::RenderBundleEncoder<'a>),
+    ) -> wgpu::RenderBundle {
+        let mut encoder =
+            self.device
+                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: None,
+                    color_formats: &[Some(Self::FORMAT)],
+                    depth_stencil: None,
+                    sample_count: 1,
+                    multiview: None,
+                });
+        encoder.set_pipeline(&self.pipeline);
+        record(&mut encoder);
+        encoder.finish(&wgpu::RenderBundleDescriptor::default())
+    }
+}
+
+/// Size of `wgpu::util::DrawIndexedIndirectArgs`, the larger of the two draws' arguments.
+const INDEXED_ARGS: u64 = 20;
+
+/// A bundle accepts every form of multi-draw. Executing them runs indirect validation,
+/// which the noop backend's limits fail: the GPU tests in `draw_indirect.rs` execute them.
+#[test]
+fn render_bundle_multi_draws_finish() {
+    let draws = IndirectDraws::new(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let indirect = draws.buffer("indirect", 3 * INDEXED_ARGS);
+    let count = draws.buffer("count", 8);
+    let index = draws.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("index"),
+        size: 12,
+        usage: wgpu::BufferUsages::INDEX,
+        mapped_at_creation: false,
+    });
+    draws.bundle(|encoder| {
+        encoder.multi_draw_indirect(&indirect, 0, 3);
+        encoder.multi_draw_indirect(&indirect, 4, 0);
+        encoder.multi_draw_indirect_count(&indirect, 12, &count, 4, 3);
+        encoder.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+        encoder.multi_draw_indexed_indirect(&indirect, 0, 3);
+        encoder.multi_draw_indexed_indirect_count(&indirect, 0, &count, 0, 3);
+    });
+}
+
+#[test]
+#[should_panic = "Indirect draw arguments of 48 bytes (count = 3) starting at 4 would overrun buffer size of 48"]
+fn render_bundle_multi_draw_beyond_buffer_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::empty());
+    let indirect = draws.buffer("indirect", 48);
+    draws.bundle(|encoder| encoder.multi_draw_indirect(&indirect, 4, 3));
+}
+
+#[test]
+#[should_panic = "Indirect buffer offset 2 is not a multiple of 4"]
+fn render_bundle_multi_draw_unaligned_offset_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::empty());
+    let indirect = draws.buffer("indirect", 48);
+    draws.bundle(|encoder| encoder.multi_draw_indirect(&indirect, 2, 2));
+}
+
+#[test]
+#[should_panic = "are required but not enabled on the device"]
+fn render_bundle_multi_draw_count_requires_feature() {
+    let draws = IndirectDraws::new(wgpu::Features::empty());
+    let indirect = draws.buffer("indirect", 48);
+    let count = draws.buffer("count", 4);
+    draws.bundle(|encoder| encoder.multi_draw_indirect_count(&indirect, 0, &count, 0, 3));
+}
+
+#[test]
+#[should_panic = "Indirect draw arguments of 64 bytes (count = 4) starting at 0 would overrun buffer size of 48"]
+fn render_bundle_multi_draw_count_beyond_buffer_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let indirect = draws.buffer("indirect", 48);
+    let count = draws.buffer("count", 4);
+    draws.bundle(|encoder| encoder.multi_draw_indirect_count(&indirect, 0, &count, 0, 4));
+}
+
+#[test]
+#[should_panic = "Indirect draw count of 4 bytes starting at 8 would overrun buffer of size 8"]
+fn render_bundle_multi_draw_count_beyond_count_buffer_fails() {
+    let draws = IndirectDraws::new(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let indirect = draws.buffer("indirect", 48);
+    let count = draws.buffer("count", 8);
+    draws.bundle(|encoder| encoder.multi_draw_indirect_count(&indirect, 0, &count, 8, 3));
+}

@@ -134,6 +134,12 @@ pub enum RenderCommandError {
         args_size: u64,
         buffer_size: u64,
     },
+    #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
+    IndirectCountBufferOverrun {
+        count_bytes: u64,
+        begin_count_offset: u64,
+        count_buffer_size: u64,
+    },
     #[error("Support for {0} is not implemented yet")]
     Unimplemented(&'static str),
 }
@@ -161,6 +167,7 @@ impl WebGpuError for RenderCommandError {
             | Self::InvalidScissorRect(..)
             | Self::UnalignedIndirectBufferOffset(..)
             | Self::IndirectBufferOverrun { .. }
+            | Self::IndirectCountBufferOverrun { .. }
             | Self::Unimplemented(..) => ErrorType::Validation,
         }
     }

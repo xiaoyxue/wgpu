@@ -499,16 +499,20 @@ impl RenderBundleEncoder {
                 &RenderCommand::DrawIndirect {
                     buffer,
                     offset,
-                    count: 1,
+                    count,
                     family,
                     vertex_or_index_limit: None,
                     instance_limit: None,
                 } => {
                     let scope = PassErrorScope::Draw {
-                        kind: DrawKind::DrawIndirect,
+                        kind: if count != 1 {
+                            DrawKind::MultiDrawIndirect
+                        } else {
+                            DrawKind::DrawIndirect
+                        },
                         family,
                     };
-                    multi_draw_indirect(&mut state, &buffer_guard, buffer, offset, family)
+                    multi_draw_indirect(&mut state, &buffer_guard, buffer, offset, count, family)
                         .map_pass_err(scope)?;
                 }
                 &RenderCommand::DrawIndirect {
@@ -519,8 +523,31 @@ impl RenderBundleEncoder {
                 } => {
                     unreachable!("unexpected (multi-)draw indirect with count {count}, vertex_or_index_limits {vertex_or_index_limit:?}, instance_limit {instance_limit:?} found in a render bundle");
                 }
-                &RenderCommand::MultiDrawIndirectCount { .. }
-                | &RenderCommand::PushDebugGroup { color: _, len: _ }
+                &RenderCommand::MultiDrawIndirectCount {
+                    buffer,
+                    offset,
+                    count_buffer,
+                    count_buffer_offset,
+                    max_count,
+                    family,
+                } => {
+                    let scope = PassErrorScope::Draw {
+                        kind: DrawKind::MultiDrawIndirectCount,
+                        family,
+                    };
+                    multi_draw_indirect_count(
+                        &mut state,
+                        &buffer_guard,
+                        buffer,
+                        offset,
+                        count_buffer,
+                        count_buffer_offset,
+                        max_count,
+                        family,
+                    )
+                    .map_pass_err(scope)?;
+                }
+                &RenderCommand::PushDebugGroup { color: _, len: _ }
                 | &RenderCommand::InsertDebugMarker { color: _, len: _ }
                 | &RenderCommand::PopDebugGroup => {
                     unimplemented!("not supported by a render bundle")
@@ -787,6 +814,110 @@ impl RenderBundleEncoder {
             vertex_or_index_limit: None,
             instance_limit: None,
         });
+        Ok(())
+    }
+
+    pub fn multi_draw_indirect(
+        &mut self,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        pass_base!(
+            self,
+            PassErrorScope::Draw {
+                kind: DrawKind::MultiDrawIndirect,
+                family: DrawCommandFamily::Draw
+            }
+        );
+        self.base.commands.push(RenderCommand::DrawIndirect {
+            buffer: buffer_id,
+            offset,
+            count,
+            family: DrawCommandFamily::Draw,
+            vertex_or_index_limit: None,
+            instance_limit: None,
+        });
+        Ok(())
+    }
+
+    pub fn multi_draw_indexed_indirect(
+        &mut self,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        pass_base!(
+            self,
+            PassErrorScope::Draw {
+                kind: DrawKind::MultiDrawIndirect,
+                family: DrawCommandFamily::DrawIndexed
+            }
+        );
+        self.base.commands.push(RenderCommand::DrawIndirect {
+            buffer: buffer_id,
+            offset,
+            count,
+            family: DrawCommandFamily::DrawIndexed,
+            vertex_or_index_limit: None,
+            instance_limit: None,
+        });
+        Ok(())
+    }
+
+    pub fn multi_draw_indirect_count(
+        &mut self,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        pass_base!(
+            self,
+            PassErrorScope::Draw {
+                kind: DrawKind::MultiDrawIndirectCount,
+                family: DrawCommandFamily::Draw
+            }
+        );
+        self.base
+            .commands
+            .push(RenderCommand::MultiDrawIndirectCount {
+                buffer: buffer_id,
+                offset,
+                count_buffer: count_buffer_id,
+                count_buffer_offset,
+                max_count,
+                family: DrawCommandFamily::Draw,
+            });
+        Ok(())
+    }
+
+    pub fn multi_draw_indexed_indirect_count(
+        &mut self,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        pass_base!(
+            self,
+            PassErrorScope::Draw {
+                kind: DrawKind::MultiDrawIndirectCount,
+                family: DrawCommandFamily::DrawIndexed
+            }
+        );
+        self.base
+            .commands
+            .push(RenderCommand::MultiDrawIndirectCount {
+                buffer: buffer_id,
+                offset,
+                count_buffer: count_buffer_id,
+                count_buffer_offset,
+                max_count,
+                family: DrawCommandFamily::DrawIndexed,
+            });
         Ok(())
     }
 
@@ -1161,6 +1292,7 @@ fn multi_draw_indirect(
     buffer_guard: &crate::storage::Storage<Fallible<Buffer>>,
     buffer_id: id::Id<id::markers::Buffer>,
     offset: u64,
+    count: u32,
     family: DrawCommandFamily,
 ) -> Result<(), RenderBundleErrorInner> {
     state.is_ready(family)?;
@@ -1178,23 +1310,38 @@ fn multi_draw_indirect(
     }
 
     let stride = super::get_src_stride_of_indirect_args(family);
-    match offset.checked_add(stride) {
-        Some(end_offset) if end_offset <= buffer.size => {}
-        _ => {
+    let args_size = match stride.checked_mul(u64::from(count)) {
+        Some(sz) if sz <= buffer.size && buffer.size - sz >= offset => sz,
+        args_size => {
             return Err(RenderCommandError::IndirectBufferOverrun {
-                count: 1,
+                count,
                 offset,
-                args_size: stride,
+                args_size: args_size.unwrap_or(u64::MAX),
                 buffer_size: buffer.size,
             }
             .into());
         }
+    };
+
+    let buffer_uses = if state.device.indirect_validation.is_some()
+        && family != DrawCommandFamily::DrawMeshTasks
+    {
+        wgt::BufferUses::STORAGE_READ_ONLY
+    } else {
+        wgt::BufferUses::INDIRECT
+    };
+
+    state.trackers.buffers.merge_single(&buffer, buffer_uses)?;
+
+    if count == 0 {
+        return Ok(());
     }
+
     state
         .buffer_memory_init_actions
         .extend(buffer.initialization_status.read().create_action(
             &buffer,
-            offset..(offset + stride),
+            offset..(offset + args_size),
             MemoryInitKind::NeedsInitializedMemory,
         ));
 
@@ -1207,27 +1354,117 @@ fn multi_draw_indirect(
     };
     let instance_limit = state.vertex.limits.instance_limit;
 
-    let buffer_uses = if state.device.indirect_validation.is_some()
-        && family != DrawCommandFamily::DrawMeshTasks
-    {
-        wgt::BufferUses::STORAGE_READ_ONLY
-    } else {
-        wgt::BufferUses::INDIRECT
-    };
-
-    state.trackers.buffers.merge_single(&buffer, buffer_uses)?;
-
     state.flush_vertex_buffers();
     state.flush_bindings();
     state.commands.push(ArcRenderCommand::DrawIndirect {
         buffer,
         offset,
-        count: 1,
+        count,
         family,
 
         vertex_or_index_limit: Some(vertex_or_index_limit),
         instance_limit: Some(instance_limit),
     });
+    Ok(())
+}
+
+fn multi_draw_indirect_count(
+    state: &mut State,
+    buffer_guard: &crate::storage::Storage<Fallible<Buffer>>,
+    buffer_id: id::Id<id::markers::Buffer>,
+    offset: u64,
+    count_buffer_id: id::Id<id::markers::Buffer>,
+    count_buffer_offset: u64,
+    max_count: u32,
+    family: DrawCommandFamily,
+) -> Result<(), RenderBundleErrorInner> {
+    state.is_ready(family)?;
+    state
+        .device
+        .require_features(wgt::Features::MULTI_DRAW_INDIRECT_COUNT)?;
+    state
+        .device
+        .require_downlevel_flags(wgt::DownlevelFlags::INDIRECT_EXECUTION)?;
+
+    let buffer = buffer_guard.get(buffer_id).get()?;
+    let count_buffer = buffer_guard.get(count_buffer_id).get()?;
+
+    buffer.same_device(&state.device)?;
+    count_buffer.same_device(&state.device)?;
+    buffer.check_usage(wgt::BufferUsages::INDIRECT)?;
+    count_buffer.check_usage(wgt::BufferUsages::INDIRECT)?;
+
+    if !offset.is_multiple_of(4) {
+        return Err(RenderCommandError::UnalignedIndirectBufferOffset(offset).into());
+    }
+
+    let stride = super::get_src_stride_of_indirect_args(family);
+    let args_size = match stride.checked_mul(u64::from(max_count)) {
+        Some(sz) if sz <= buffer.size && buffer.size - sz >= offset => sz,
+        args_size => {
+            return Err(RenderCommandError::IndirectBufferOverrun {
+                count: max_count,
+                offset,
+                args_size: args_size.unwrap_or(u64::MAX),
+                buffer_size: buffer.size,
+            }
+            .into());
+        }
+    };
+
+    let count_bytes = 4;
+    if count_buffer.size < count_bytes || count_buffer.size - count_bytes < count_buffer_offset {
+        return Err(RenderCommandError::IndirectCountBufferOverrun {
+            begin_count_offset: count_buffer_offset,
+            count_bytes,
+            count_buffer_size: count_buffer.size,
+        }
+        .into());
+    }
+
+    // Like a render pass, a count draw bypasses indirect validation: the GPU reads
+    // both buffers directly.
+    state
+        .trackers
+        .buffers
+        .merge_single(&buffer, wgt::BufferUses::INDIRECT)?;
+    state
+        .trackers
+        .buffers
+        .merge_single(&count_buffer, wgt::BufferUses::INDIRECT)?;
+
+    state
+        .buffer_memory_init_actions
+        .extend(buffer.initialization_status.read().create_action(
+            &buffer,
+            offset..(offset + args_size),
+            MemoryInitKind::NeedsInitializedMemory,
+        ));
+    state.buffer_memory_init_actions.extend(
+        count_buffer.initialization_status.read().create_action(
+            &count_buffer,
+            count_buffer_offset..(count_buffer_offset + count_bytes),
+            MemoryInitKind::NeedsInitializedMemory,
+        ),
+    );
+
+    if family == DrawCommandFamily::DrawIndexed {
+        let index = state.index.as_mut().unwrap();
+        state.commands.extend(index.flush());
+    }
+
+    state.flush_vertex_buffers();
+    state.flush_bindings();
+    state
+        .commands
+        .push(ArcRenderCommand::MultiDrawIndirectCount {
+            buffer,
+            offset,
+            count_buffer,
+            count_buffer_offset,
+            max_count,
+            family,
+        });
     Ok(())
 }
 
@@ -1499,44 +1736,77 @@ impl RenderBundle {
                 Cmd::DrawIndirect {
                     buffer,
                     offset,
-                    count: 1,
+                    count,
                     family,
 
                     vertex_or_index_limit,
                     instance_limit,
                 } => {
-                    let (buffer, offset) = if self.device.indirect_validation.is_some()
+                    if self.device.indirect_validation.is_some()
                         && *family != DrawCommandFamily::DrawMeshTasks
                     {
-                        let (dst_resource_index, offset) = indirect_draw_validation_batcher.add(
-                            indirect_draw_validation_resources,
+                        super::render::encode_validated_indirect_draws(
+                            raw,
                             &self.device,
+                            indirect_draw_validation_resources,
+                            indirect_draw_validation_batcher,
                             buffer,
                             *offset,
+                            *count,
                             *family,
                             vertex_or_index_limit
                                 .expect("finalized render bundle missing vertex_or_index_limit"),
                             instance_limit.expect("finalized render bundle missing instance_limit"),
                         )?;
-
-                        let dst_buffer =
-                            indirect_draw_validation_resources.get_dst_buffer(dst_resource_index);
-                        (dst_buffer, offset)
                     } else {
-                        (buffer.try_raw(snatch_guard)?, *offset)
-                    };
-                    match family {
-                        DrawCommandFamily::Draw => unsafe { raw.draw_indirect(buffer, offset, 1) },
-                        DrawCommandFamily::DrawIndexed => unsafe {
-                            raw.draw_indexed_indirect(buffer, offset, 1)
-                        },
-                        DrawCommandFamily::DrawMeshTasks => unsafe {
-                            raw.draw_mesh_tasks_indirect(buffer, offset, 1);
-                        },
+                        super::render::encode_indirect_draws(
+                            raw,
+                            *family,
+                            buffer.try_raw(snatch_guard)?,
+                            *offset,
+                            *count,
+                        );
                     }
                 }
-                Cmd::DrawIndirect { .. } | Cmd::MultiDrawIndirectCount { .. } => {
-                    return Err(ExecutionError::Unimplemented("multi-draw-indirect"))
+                Cmd::MultiDrawIndirectCount {
+                    buffer,
+                    offset,
+                    count_buffer,
+                    count_buffer_offset,
+                    max_count,
+                    family,
+                } => {
+                    let buffer = buffer.try_raw(snatch_guard)?;
+                    let count_buffer = count_buffer.try_raw(snatch_guard)?;
+                    match family {
+                        DrawCommandFamily::Draw => unsafe {
+                            raw.draw_indirect_count(
+                                buffer,
+                                *offset,
+                                count_buffer,
+                                *count_buffer_offset,
+                                *max_count,
+                            )
+                        },
+                        DrawCommandFamily::DrawIndexed => unsafe {
+                            raw.draw_indexed_indirect_count(
+                                buffer,
+                                *offset,
+                                count_buffer,
+                                *count_buffer_offset,
+                                *max_count,
+                            )
+                        },
+                        DrawCommandFamily::DrawMeshTasks => unsafe {
+                            raw.draw_mesh_tasks_indirect_count(
+                                buffer,
+                                *offset,
+                                count_buffer,
+                                *count_buffer_offset,
+                                *max_count,
+                            )
+                        },
+                    }
                 }
                 Cmd::PushDebugGroup { .. } | Cmd::InsertDebugMarker { .. } | Cmd::PopDebugGroup => {
                     return Err(ExecutionError::Unimplemented("debug-markers"))
@@ -1806,6 +2076,8 @@ pub enum RenderBundleErrorInner {
     #[error(transparent)]
     Draw(#[from] DrawError),
     #[error(transparent)]
+    MissingFeatures(#[from] MissingFeatures),
+    #[error(transparent)]
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
     #[error(transparent)]
     Bind(#[from] BindError),
@@ -1841,6 +2113,7 @@ impl WebGpuError for RenderBundleError {
             RenderBundleErrorInner::Device(e) => e.webgpu_error_type(),
             RenderBundleErrorInner::RenderCommand(e) => e.webgpu_error_type(),
             RenderBundleErrorInner::Draw(e) => e.webgpu_error_type(),
+            RenderBundleErrorInner::MissingFeatures(e) => e.webgpu_error_type(),
             RenderBundleErrorInner::MissingDownlevelFlags(e) => e.webgpu_error_type(),
             RenderBundleErrorInner::Bind(e) => e.webgpu_error_type(),
             RenderBundleErrorInner::InvalidResource(e) => e.webgpu_error_type(),
@@ -2115,6 +2388,142 @@ impl crate::global::Global {
             .expect("RenderBundleEncoders should not be accessed concurrently");
 
         bundle_encoder.draw_indexed_indirect(buffer_id, offset)
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indirect(
+        &self,
+        bundle: &mut RenderBundleEncoder,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        bundle.multi_draw_indirect(buffer_id, offset, count)
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indirect_with_id(
+        &self,
+        bundle_encoder: id::RenderBundleEncoderId,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        let bundle_encoder = self.hub.render_bundle_encoders.get(bundle_encoder);
+
+        let mut bundle_encoder = bundle_encoder
+            .try_lock()
+            .expect("RenderBundleEncoders should not be accessed concurrently");
+
+        bundle_encoder.multi_draw_indirect(buffer_id, offset, count)
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indexed_indirect(
+        &self,
+        bundle: &mut RenderBundleEncoder,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        bundle.multi_draw_indexed_indirect(buffer_id, offset, count)
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indexed_indirect_with_id(
+        &self,
+        bundle_encoder: id::RenderBundleEncoderId,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count: u32,
+    ) -> Result<(), PassStateError> {
+        let bundle_encoder = self.hub.render_bundle_encoders.get(bundle_encoder);
+
+        let mut bundle_encoder = bundle_encoder
+            .try_lock()
+            .expect("RenderBundleEncoders should not be accessed concurrently");
+
+        bundle_encoder.multi_draw_indexed_indirect(buffer_id, offset, count)
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indirect_count(
+        &self,
+        bundle: &mut RenderBundleEncoder,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        bundle.multi_draw_indirect_count(
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_buffer_offset,
+            max_count,
+        )
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indirect_count_with_id(
+        &self,
+        bundle_encoder: id::RenderBundleEncoderId,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        let bundle_encoder = self.hub.render_bundle_encoders.get(bundle_encoder);
+
+        let mut bundle_encoder = bundle_encoder
+            .try_lock()
+            .expect("RenderBundleEncoders should not be accessed concurrently");
+
+        bundle_encoder.multi_draw_indirect_count(
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_buffer_offset,
+            max_count,
+        )
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indexed_indirect_count(
+        &self,
+        bundle: &mut RenderBundleEncoder,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        bundle.multi_draw_indexed_indirect_count(
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_buffer_offset,
+            max_count,
+        )
+    }
+
+    pub fn render_bundle_encoder_multi_draw_indexed_indirect_count_with_id(
+        &self,
+        bundle_encoder: id::RenderBundleEncoderId,
+        buffer_id: id::BufferId,
+        offset: wgt::BufferAddress,
+        count_buffer_id: id::BufferId,
+        count_buffer_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), PassStateError> {
+        let bundle_encoder = self.hub.render_bundle_encoders.get(bundle_encoder);
+
+        let mut bundle_encoder = bundle_encoder
+            .try_lock()
+            .expect("RenderBundleEncoders should not be accessed concurrently");
+
+        bundle_encoder.multi_draw_indexed_indirect_count(
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_buffer_offset,
+            max_count,
+        )
     }
 
     pub fn render_bundle_encoder_push_debug_group(

@@ -3919,6 +3919,92 @@ impl dispatch::RenderBundleEncoderInterface for CoreRenderBundleEncoder {
             .expect("RenderBundleEncoder should not have ended");
     }
 
+    fn multi_draw_indirect(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count: u32,
+    ) {
+        let indirect_buffer = indirect_buffer.as_core();
+
+        self.context
+            .0
+            .render_bundle_encoder_multi_draw_indirect(
+                &mut self.encoder,
+                indirect_buffer.id,
+                indirect_offset,
+                count,
+            )
+            .expect("RenderBundleEncoder should not have ended");
+    }
+
+    fn multi_draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count: u32,
+    ) {
+        let indirect_buffer = indirect_buffer.as_core();
+
+        self.context
+            .0
+            .render_bundle_encoder_multi_draw_indexed_indirect(
+                &mut self.encoder,
+                indirect_buffer.id,
+                indirect_offset,
+                count,
+            )
+            .expect("RenderBundleEncoder should not have ended");
+    }
+
+    fn multi_draw_indirect_count(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count_buffer: &dispatch::DispatchBuffer,
+        count_buffer_offset: crate::BufferAddress,
+        max_count: u32,
+    ) {
+        let indirect_buffer = indirect_buffer.as_core();
+        let count_buffer = count_buffer.as_core();
+
+        self.context
+            .0
+            .render_bundle_encoder_multi_draw_indirect_count(
+                &mut self.encoder,
+                indirect_buffer.id,
+                indirect_offset,
+                count_buffer.id,
+                count_buffer_offset,
+                max_count,
+            )
+            .expect("RenderBundleEncoder should not have ended");
+    }
+
+    fn multi_draw_indexed_indirect_count(
+        &mut self,
+        indirect_buffer: &dispatch::DispatchBuffer,
+        indirect_offset: crate::BufferAddress,
+        count_buffer: &dispatch::DispatchBuffer,
+        count_buffer_offset: crate::BufferAddress,
+        max_count: u32,
+    ) {
+        let indirect_buffer = indirect_buffer.as_core();
+        let count_buffer = count_buffer.as_core();
+
+        self.context
+            .0
+            .render_bundle_encoder_multi_draw_indexed_indirect_count(
+                &mut self.encoder,
+                indirect_buffer.id,
+                indirect_offset,
+                count_buffer.id,
+                count_buffer_offset,
+                max_count,
+            )
+            .expect("RenderBundleEncoder should not have ended");
+    }
+
     fn finish(mut self, desc: &crate::RenderBundleDescriptor<'_>) -> dispatch::DispatchRenderBundle
     where
         Self: Sized,
