@@ -386,6 +386,8 @@ struct PrivateCapabilities {
     /// True if memory can be allocated for one image with `VkMemoryDedicatedAllocateInfo`
     /// (Vulkan 1.1; wgpu-hal doesn't enable `VK_KHR_dedicated_allocation` on 1.0 devices).
     dedicated_allocation: bool,
+    /// `VkPhysicalDeviceLimits::maxMemoryAllocationCount`.
+    max_memory_allocation_count: u32,
     maximum_samplers: u32,
 
     /// True if this adapter supports the [`VK_KHR_shader_integer_dot_product`] extension

@@ -15,12 +15,20 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
-/// Images at least this large get their own `VkDeviceMemory` instead of a range of a shared
-/// block. A block only goes back to the driver once every allocation in it is freed, and
-/// mipmapped power-of-two images are just over a third of a power-of-two block (a 4096x4096
-/// RGBA8 image with mips is 1707 bytes over a third of 256 MiB), so two of them leave about
-/// a third of their block unused. Filament uses the same threshold (`VulkanTexture.cpp`).
+/// Images at least this large get a dedicated `VkDeviceMemory` instead of a range of a shared
+/// block. Mipmapped power-of-two images are just over a third of a power-of-two block (a
+/// 4096x4096 RGBA8 image with mips is 1707 bytes over a third of 256 MiB), so two of them
+/// leave a third of their block unused. Filament uses the same threshold (`VulkanTexture.cpp`).
 const DEDICATED_IMAGE_MIN_SIZE: u64 = 2 * 1024 * 1024;
+
+/// Whether an image may have a dedicated `VkDeviceMemory`, given a count of the `live` memory
+/// objects. As in VMA, dedicated memory stops at 3/4 of `maxMemoryAllocationCount` and leaves
+/// the rest to shared blocks; a limit of at least `u32::MAX / 4` is never near, so `live` is
+/// only counted below it.
+fn may_dedicate(max_memory_allocation_count: u32, live: impl FnOnce() -> usize) -> bool {
+    max_memory_allocation_count >= u32::MAX / 4
+        || live() < max_memory_allocation_count as usize / 4 * 3
+}
 
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
@@ -1196,9 +1204,13 @@ impl crate::Device for super::Device {
 
         let name = desc.label.unwrap_or("Unlabeled texture");
 
-        let allocation = self
-            .mem_allocator
-            .lock()
+        let mut allocator = self.mem_allocator.lock();
+        let dedicated = self.shared.private_caps.dedicated_allocation
+            && image.requirements.size >= DEDICATED_IMAGE_MIN_SIZE
+            && may_dedicate(self.shared.private_caps.max_memory_allocation_count, || {
+                allocator.generate_report().blocks.len()
+            });
+        let allocation = allocator
             .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
                 name,
                 requirements: vk::MemoryRequirements {
@@ -1208,9 +1220,7 @@ impl crate::Device for super::Device {
                 },
                 location: gpu_allocator::MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: if self.shared.private_caps.dedicated_allocation
-                    && image.requirements.size >= DEDICATED_IMAGE_MIN_SIZE
-                {
+                allocation_scheme: if dedicated {
                     gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image.raw)
                 } else {
                     gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
@@ -1220,17 +1230,20 @@ impl crate::Device for super::Device {
                 unsafe { self.shared.raw.destroy_image(image.raw, None) };
             })?;
 
-        self.counters.texture_memory.add(allocation.size() as isize);
-
-        unsafe {
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_image_memory(image.raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_image(image.raw, None) };
-        })?;
+            if let Err(err) = allocator.free(allocation) {
+                log::warn!("Failed to free texture allocation: {err}");
+            }
+            return Err(super::map_host_device_oom_err(err));
+        }
+        drop(allocator);
+
+        self.counters.texture_memory.add(allocation.size() as isize);
 
         Ok(unsafe {
             self.texture_from_raw(
@@ -3126,4 +3139,124 @@ impl super::DeviceShared {
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use super::super::{Device, PrivateCapabilities, Texture, TextureMemory};
+    use crate::{Adapter as _, Device as _, Instance as _};
+
+    /// The first Vulkan adapter's device, with `adjust` applied to the adapter's capabilities,
+    /// or `None` without a Vulkan adapter.
+    fn device(adjust: impl FnOnce(&mut PrivateCapabilities)) -> Option<Device> {
+        let instance = unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "wgpu-hal test",
+                flags: wgt::InstanceFlags::from_build_config().with_env(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        }
+        .ok()?;
+        let mut exposed = unsafe { instance.enumerate_adapters(None) }
+            .into_iter()
+            .next()?;
+        adjust(&mut exposed.adapter.private_caps);
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::default(),
+                &wgt::MemoryHints::Performance,
+            )
+        }
+        .unwrap();
+        Some(open.device)
+    }
+
+    /// A `size`x`size` RGBA8 texture: 4 MiB at 1024, 256 KiB at 256.
+    fn texture(device: &Device, size: u32) -> Texture {
+        unsafe {
+            device.create_texture(&crate::TextureDescriptor {
+                label: Some("test"),
+                size: wgt::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgt::TextureDimension::D2,
+                format: wgt::TextureFormat::Rgba8Unorm,
+                usage: wgt::TextureUses::COPY_DST | wgt::TextureUses::RESOURCE,
+                memory_flags: crate::MemoryFlags::empty(),
+                view_formats: vec![],
+            })
+        }
+        .unwrap()
+    }
+
+    fn dedicated(texture: &Texture) -> bool {
+        matches!(&texture.memory, TextureMemory::Allocation(allocation) if allocation.is_dedicated())
+    }
+
+    fn live_memory_objects(device: &Device) -> usize {
+        device.mem_allocator.lock().generate_report().blocks.len()
+    }
+
+    fn destroy(device: &Device, textures: Vec<Texture>) {
+        for texture in textures {
+            unsafe { device.destroy_texture(texture) };
+        }
+    }
+
+    #[test]
+    fn dedicated_memory_stops_at_three_quarters_of_the_allocation_count() {
+        assert!(super::may_dedicate(16, || 11));
+        assert!(!super::may_dedicate(16, || 12));
+        assert!(super::may_dedicate(u32::MAX, || unreachable!()));
+    }
+
+    #[test]
+    fn images_of_at_least_2_mib_get_dedicated_memory_from_vulkan_1_1() {
+        for vulkan_1_1 in [true, false] {
+            let Some(device) = device(|caps| caps.dedicated_allocation &= vulkan_1_1) else {
+                return;
+            };
+            let textures = vec![texture(&device, 1024), texture(&device, 256)];
+            assert_eq!(
+                [dedicated(&textures[0]), dedicated(&textures[1])],
+                [device.shared.private_caps.dedicated_allocation, false],
+                "Vulkan 1.1: {vulkan_1_1}"
+            );
+            destroy(&device, textures);
+        }
+    }
+
+    #[test]
+    fn dedicated_images_leave_a_quarter_of_max_memory_allocation_count() {
+        let Some(device) = device(|caps| caps.max_memory_allocation_count = 16) else {
+            return;
+        };
+        if !device.shared.private_caps.dedicated_allocation {
+            return;
+        }
+        let before = live_memory_objects(&device);
+        let mut textures: Vec<_> = (0..16).map(|_| texture(&device, 1024)).collect();
+        let count = textures.iter().filter(|texture| dedicated(texture)).count();
+        assert_eq!(count, 12 - before);
+        assert!(!dedicated(textures.last().unwrap()));
+        assert!(live_memory_objects(&device) <= 13);
+
+        while live_memory_objects(&device) >= 12 {
+            let index = textures.iter().position(dedicated).unwrap();
+            unsafe { device.destroy_texture(textures.swap_remove(index)) };
+        }
+        textures.push(texture(&device, 1024));
+        assert!(dedicated(textures.last().unwrap()));
+        destroy(&device, textures);
+    }
 }

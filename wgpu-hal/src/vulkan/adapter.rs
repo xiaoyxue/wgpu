@@ -2444,6 +2444,10 @@ impl super::Instance {
             image_format_list: phd_capabilities.device_api_version >= vk::API_VERSION_1_2
                 || phd_capabilities.supports_extension(khr::image_format_list::NAME),
             dedicated_allocation: phd_capabilities.device_api_version >= vk::API_VERSION_1_1,
+            max_memory_allocation_count: phd_capabilities
+                .properties
+                .limits
+                .max_memory_allocation_count,
             maximum_samplers: phd_capabilities
                 .properties
                 .limits
