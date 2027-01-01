@@ -382,6 +382,10 @@ struct PrivateCapabilities {
     robust_image_access2: bool,
     zero_initialize_workgroup_memory: bool,
     image_format_list: bool,
+
+    /// True if memory can be allocated for one image with `VkMemoryDedicatedAllocateInfo`
+    /// (Vulkan 1.1; wgpu-hal doesn't enable `VK_KHR_dedicated_allocation` on 1.0 devices).
+    dedicated_allocation: bool,
     maximum_samplers: u32,
 
     /// True if this adapter supports the [`VK_KHR_shader_integer_dot_product`] extension
