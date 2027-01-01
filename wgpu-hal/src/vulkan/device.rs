@@ -476,10 +476,38 @@ impl super::Device {
         let image =
             self.create_image_without_memory(desc, Some(&mut external_memory_image_info))?;
 
+        let result = self.import_d3d11_memory(d3d11_shared_handle, image.raw, &image.requirements);
+
+        match result {
+            Ok(memory) => Ok(unsafe {
+                self.texture_from_raw(
+                    image.raw,
+                    desc,
+                    None,
+                    super::TextureMemory::Dedicated(memory),
+                )
+            }),
+            Err(e) => {
+                // Clean up the VkImage on failure.
+                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                Err(e)
+            }
+        }
+    }
+
+    /// Import the memory of a D3D11 shared handle and bind it to the image.
+    ///
+    /// On failure, the caller is responsible for destroying the VkImage.
+    #[cfg(windows)]
+    fn import_d3d11_memory(
+        &self,
+        d3d11_shared_handle: windows::Win32::Foundation::HANDLE,
+        image: vk::Image,
+        requirements: &vk::MemoryRequirements,
+    ) -> Result<vk::DeviceMemory, crate::DeviceError> {
         // Some external memory types require dedicated allocation
         // https://docs.vulkan.org/guide/latest/extensions/external.html#_importing_memory
-        let mut dedicated_allocate_info =
-            vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
+        let mut dedicated_allocate_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
 
         let mut import_memory_info = vk::ImportMemoryWin32HandleInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE)
@@ -492,33 +520,27 @@ impl super::Device {
 
         let mem_type_index = self
             .find_memory_type_index(
-                image.requirements.memory_type_bits,
+                requirements.memory_type_bits,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
             .ok_or(crate::DeviceError::Unexpected)?;
 
         let memory_allocate_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(image.requirements.size)
+            .allocation_size(requirements.size)
             .memory_type_index(mem_type_index as _)
             .push_next(&mut import_memory_info);
         let mut allocator = self.mem_allocator.lock();
         allocator.check_room()?;
         let memory = unsafe { self.shared.raw.allocate_memory(&memory_allocate_info, None) }
             .map_err(super::map_host_device_oom_err)?;
+
+        unsafe { self.shared.raw.bind_image_memory(image, memory, 0) }.map_err(|e| {
+            unsafe { self.shared.raw.free_memory(memory, None) };
+            super::map_host_device_oom_err(e)
+        })?;
         allocator.add_memory(memory);
-        drop(allocator);
 
-        unsafe { self.shared.raw.bind_image_memory(image.raw, memory, 0) }
-            .map_err(super::map_host_device_oom_err)?;
-
-        Ok(unsafe {
-            self.texture_from_raw(
-                image.raw,
-                desc,
-                None,
-                super::TextureMemory::Dedicated(memory),
-            )
-        })
+        Ok(memory)
     }
 
     /// Import a DMA-buf as a texture. Currently only supports single-plane DMA-bufs.
@@ -1267,8 +1289,17 @@ impl crate::Device for super::Device {
                 }
             }
             super::TextureMemory::Dedicated(memory) => {
-                self.mem_allocator.lock().remove_memory(memory);
+                // The memory keeps its slot until the driver frees it: another thread must not
+                // allocate past `maxMemoryAllocationCount` in between.
+                let mut allocator = self.mem_allocator.lock();
+                #[cfg(test)]
+                tests::BEFORE_DEDICATED_FREE.with(|hook| {
+                    if let Some(hook) = hook.take() {
+                        hook()
+                    }
+                });
                 unsafe { self.shared.raw.free_memory(memory, None) };
+                allocator.remove_memory(memory);
             }
             super::TextureMemory::External => {}
         }
@@ -3142,12 +3173,26 @@ struct ImageWithoutMemory {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+    use core::{
+        cell::Cell,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use ash::vk;
 
     use super::super::{Device, PrivateCapabilities, Texture, TextureMemory};
     use crate::{Adapter as _, Device as _, Instance as _};
 
     const MIB: u64 = 1024 * 1024;
+
+    std::thread_local! {
+        /// Runs in `destroy_texture` just before the driver frees a texture's
+        /// `TextureMemory::Dedicated`.
+        pub(super) static BEFORE_DEDICATED_FREE: Cell<Option<Box<dyn FnOnce()>>> =
+            const { Cell::new(None) };
+    }
 
     /// The first Vulkan adapter's device, with `adjust` applied to the adapter's capabilities,
     /// or `None` without a Vulkan adapter.
@@ -3182,37 +3227,68 @@ mod tests {
     }
 
     /// A `size`x`size` RGBA8 texture: 16 MiB at 2048, 4 MiB at 1024, 256 KiB at 256.
-    fn texture(device: &Device, size: u32) -> Result<Texture, crate::DeviceError> {
-        unsafe {
-            device.create_texture(&crate::TextureDescriptor {
-                label: Some("test"),
-                size: wgt::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgt::TextureDimension::D2,
-                format: wgt::TextureFormat::Rgba8Unorm,
-                usage: wgt::TextureUses::COPY_DST | wgt::TextureUses::RESOURCE,
-                memory_flags: crate::MemoryFlags::empty(),
-                view_formats: vec![],
-            })
+    fn descriptor(size: u32) -> crate::TextureDescriptor<'static> {
+        crate::TextureDescriptor {
+            label: Some("test"),
+            size: wgt::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgt::TextureDimension::D2,
+            format: wgt::TextureFormat::Rgba8Unorm,
+            usage: wgt::TextureUses::COPY_DST | wgt::TextureUses::RESOURCE,
+            memory_flags: crate::MemoryFlags::empty(),
+            view_formats: vec![],
         }
+    }
+
+    fn texture(device: &Device, size: u32) -> Result<Texture, crate::DeviceError> {
+        unsafe { device.create_texture(&descriptor(size)) }
+    }
+
+    /// A texture whose memory is allocated and counted outside gpu-allocator, as an import's
+    /// (`TextureMemory::Dedicated`).
+    fn imported_texture(device: &Device, size: u32) -> Texture {
+        let desc = descriptor(size);
+        let image = device.create_image_without_memory(&desc, None).unwrap();
+        let memory_type = device
+            .find_memory_type_index(
+                image.requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(image.requirements.size)
+            .memory_type_index(memory_type as u32);
+        let mut allocator = device.mem_allocator.lock();
+        allocator.check_room().unwrap();
+        let memory = unsafe { device.shared.raw.allocate_memory(&info, None) }.unwrap();
+        unsafe { device.shared.raw.bind_image_memory(image.raw, memory, 0) }.unwrap();
+        allocator.add_memory(memory);
+        drop(allocator);
+        unsafe { device.texture_from_raw(image.raw, &desc, None, TextureMemory::Dedicated(memory)) }
     }
 
     fn dedicated(texture: &Texture) -> bool {
         matches!(&texture.memory, TextureMemory::Allocation(allocation) if allocation.is_dedicated())
     }
 
+    /// wgpu-hal's count of live memory objects, and the blocks in gpu-allocator's report.
+    fn counts(device: &Device) -> (usize, usize) {
+        let allocator = device.mem_allocator.lock();
+        let blocks = allocator.raw.generate_report().blocks.len();
+        (allocator.memory_objects(), blocks)
+    }
+
     /// The memory objects that gpu-allocator holds, after checking the count that wgpu-hal
     /// keeps of them.
     fn live_memory_objects(device: &Device) -> usize {
-        let allocator = device.mem_allocator.lock();
-        let live = allocator.raw.generate_report().blocks.len();
-        assert_eq!(allocator.memory_objects(), live);
-        live
+        let (counted, blocks) = counts(device);
+        assert_eq!(counted, blocks);
+        blocks
     }
 
     fn destroy(device: &Device, textures: Vec<Texture>) {
@@ -3306,5 +3382,54 @@ mod tests {
         assert!(dedicated(textures.last().unwrap()));
         destroy(&device, textures);
         live_memory_objects(&device);
+    }
+
+    #[test]
+    fn imported_memory_keeps_its_slot_until_the_driver_frees_it() {
+        let Some(device) = device(
+            |caps| caps.max_memory_allocation_count = 16,
+            wgt::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 * MIB..4 * MIB,
+            },
+        ) else {
+            return;
+        };
+        let mut textures = Vec::new();
+        while live_memory_objects(&device) < 15 {
+            textures.push(texture(&device, 2048).unwrap());
+        }
+        let imported = imported_texture(&device, 2048);
+        assert_eq!(counts(&device), (16, 15));
+
+        // Just before the driver frees the imported memory, another thread allocates an image
+        // that needs a block of its own. It must wait until the memory is freed.
+        let (go, start) = std::sync::mpsc::channel();
+        let (done, allocated) = std::sync::mpsc::channel();
+        let early = Arc::new(AtomicBool::new(false));
+        let flag = early.clone();
+        BEFORE_DEDICATED_FREE.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                go.send(()).unwrap();
+                let allocated = allocated.recv_timeout(Duration::from_millis(500));
+                flag.store(allocated.is_ok(), Ordering::Relaxed);
+            })))
+        });
+        let device = &device;
+        std::thread::scope(|scope| {
+            let other = scope.spawn(move || {
+                start.recv().unwrap();
+                let texture = texture(device, 2048);
+                let _ = done.send(());
+                texture
+            });
+            unsafe { device.destroy_texture(imported) };
+            textures.push(other.join().unwrap().unwrap());
+        });
+        assert!(
+            !early.load(Ordering::Relaxed),
+            "allocated while the imported memory was live"
+        );
+        assert_eq!(live_memory_objects(device), 16);
+        destroy(device, textures);
     }
 }
