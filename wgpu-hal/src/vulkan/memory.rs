@@ -32,13 +32,13 @@ impl MemoryAllocator {
     /// Whether an image may have dedicated memory. As in VMA, dedicated memory stops at 3/4 of
     /// `maxMemoryAllocationCount` and leaves the rest to shared blocks.
     pub(super) fn may_dedicate(&self) -> bool {
-        self.memory_objects.len() < self.max_memory_objects / 4 * 3
+        self.memory_objects() < self.max_memory_objects / 4 * 3
     }
 
     /// Fails with `OutOfMemory` once `maxMemoryAllocationCount` memory objects are live, before
     /// a call that could allocate one more.
     pub(super) fn check_room(&self) -> Result<(), crate::DeviceError> {
-        if self.memory_objects.len() < self.max_memory_objects {
+        if self.memory_objects() < self.max_memory_objects {
             Ok(())
         } else {
             log::warn!(
