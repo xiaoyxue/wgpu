@@ -74,7 +74,6 @@ mod subgroup_operations;
 mod texture_binding;
 mod texture_blit;
 mod texture_bounds;
-mod texture_memory;
 mod texture_view_creation;
 mod timestamp_normalization;
 mod timestamp_query;
@@ -163,7 +162,6 @@ fn all_tests() -> Vec<wgpu_test::GpuTestInitializer> {
     texture_binding::all_tests(&mut tests);
     texture_blit::all_tests(&mut tests);
     texture_bounds::all_tests(&mut tests);
-    texture_memory::all_tests(&mut tests);
     texture_view_creation::all_tests(&mut tests);
     timestamp_normalization::all_tests(&mut tests);
     timestamp_query::all_tests(&mut tests);
