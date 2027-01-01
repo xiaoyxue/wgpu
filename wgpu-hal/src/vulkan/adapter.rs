@@ -2977,7 +2977,10 @@ impl super::Adapter {
 
         let device = super::Device {
             shared,
-            mem_allocator: Mutex::new(mem_allocator),
+            mem_allocator: Mutex::new(super::memory::MemoryAllocator::new(
+                mem_allocator,
+                self.private_caps.max_memory_allocation_count,
+            )),
             desc_allocator: Mutex::new(desc_allocator),
             valid_ash_memory_types,
             naga_options,

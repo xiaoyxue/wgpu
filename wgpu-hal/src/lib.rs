@@ -448,11 +448,14 @@ impl AllocationSizes {
                 min_host_memblock_size: 64 * MB,
                 max_host_memblock_size: 128 * MB,
             },
+            // Host-visible blocks stay as large as `Performance`'s: they hold the staging of
+            // queue writes, which is freed after each submission, and a smaller block that only
+            // held it would be allocated and freed every frame.
             wgt::MemoryHints::MemoryUsage => Self {
                 min_device_memblock_size: 8 * MB,
                 max_device_memblock_size: 64 * MB,
-                min_host_memblock_size: 4 * MB,
-                max_host_memblock_size: 32 * MB,
+                min_host_memblock_size: 64 * MB,
+                max_host_memblock_size: 128 * MB,
             },
             wgt::MemoryHints::Manual {
                 suballocated_device_memory_block_size,
